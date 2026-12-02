@@ -1,4 +1,5 @@
-// Token Radar dashboard — reads window.RADAR (written by main.ts) and
+// Token Radar dashboard — radar-4 build, agent-authored in this session.
+// Reads window.RADAR (written by main.ts) and
 // renders the board, the live-token view, and one detail drawer per row.
 // The drawer re-prices the protocol from the live comps with the same
 // kernel the model uses, so the number it shows is recomputed in the page,
@@ -24,7 +25,7 @@
   D.rows.forEach(function (r) { bySlug[r.slug] = r; });
 
   // The kernel, mirrored from the model: Gaussian on ln(TVL) distance,
-  // bandwidth 1.0, same-category comps weigh 1.0, others 0.35.
+  // bandwidth 1.25, same-category comps weigh 1.0, others 0.35.
   function kernelMultiple(row) {
     var q = Math.log(row.tvl_usd);
     var pts = D.comps.map(function (c) {
@@ -103,7 +104,7 @@
       + '</div>';
     html += '<section class="panel"><h2>How the number is made — model ' + esc(D.model_version) + '</h2>'
       + '<p>Implied value = TVL × <code>multiple</code> × growth × maturity. The multiple is the kernel-weighted median of '
-      + 'log(market cap / TVL) over the ' + v.comps + ' live-token comps: a Gaussian kernel on log-TVL distance (bandwidth 1.0), '
+      + 'log(market cap / TVL) over the ' + v.comps + ' live-token comps: a Gaussian kernel on log-TVL distance (bandwidth 1.25), '
       + 'same-category comps weigh 1.0, others 0.35, clamped to [0.02, 5.0]. Growth is 1 + clamped 7-day change × 0.5; '
       + 'maturity is 0.6 + up to 0.4 for three years running with no token. No protocol name is special-cased.</p>'
       + '<p><b>Out-of-sample check, leave-one-out over the ' + v.comps + ' comps.</b> Full board formula (clamp, growth and maturity included — '
