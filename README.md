@@ -14,7 +14,7 @@ fresh in the rebuild session, after the first build's submission bundle was
 blocked on provenance (its parent session file is 108.8 MB, over the CLI's
 64 MiB limit).
 
-## The model (radar-3)
+## The model (radar-4)
 
 Implied value is a comps model, not a flat multiple:
 

@@ -40,7 +40,7 @@ export interface Snap {
 
 /** Every number the model adds to the snapshot, stated in one place. */
 export const TUNING = {
-  bandwidth: 1.0, // Gaussian kernel width on ln(TVL) distance
+  bandwidth: 1.25, // Gaussian kernel width on ln(TVL) distance
   sameCategory: 1.0, // weight of a comp in the protocol's own category
   otherCategory: 0.35, // weight of a comp in any other category
   multipleLow: 0.02, // clamp on the fitted multiple
@@ -54,7 +54,7 @@ export const TUNING = {
   unknownAgeDays: 365, // a protocol with no listing date counts as one year old
 } as const;
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 export const LIVE_SHOWN = 24;
 
 /** Categories the watchlist rule treats as a wrapped / staked / bridged product. */

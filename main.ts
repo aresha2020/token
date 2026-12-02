@@ -1,6 +1,6 @@
-// Token Radar — entrypoint (Node 22, standard library only).
+// Token Radar — entrypoint (Node 22, standard library only). radar-4 variant.
 //
-// Reads the sealed snapshot, scores it with the radar-3 model in
+// Reads the sealed snapshot, scores it with the radar-4 model in
 // lib/model.ts, and writes the whole output directory the gate reads:
 // board.json, data.js, a copy of dashboard/ and screenshots/, and
 // dossier.json built with the vendored make.fun library.
