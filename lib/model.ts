@@ -560,7 +560,7 @@ export interface BuiltRadar {
 }
 
 /** The whole board: every rankable pre-token protocol, scored and ranked. */
-export function buildBoard(snap: Snapshot): BuiltRadar {
+export function buildRadar(snap: Snapshot): BuiltRadar {
   const comps = compSet(snap);
   const validation = validateSnapshot(snap, comps);
   const watch = new Set(snap.watchlist);
@@ -630,7 +630,7 @@ export function buildBoard(snap: Snapshot): BuiltRadar {
 }
 
 /** Parse snapshot.json text; refuse unless it matches the expected shape. */
-export function parseSnapshot(text: string): Snapshot {
+export function parseSnap(text: string): Snapshot {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
