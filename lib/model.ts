@@ -1,21 +1,13 @@
-// Token Radar, model radar-3 — written fresh in the rebuild session.
+// Token Radar model — radar-4 — agent-authored in this session.
 //
-// What it does, in one paragraph: it reads the sealed DefiLlama snapshot,
-// keeps the 119 live-token protocols (token trades, market cap above zero,
-// TVL above zero, not an exchange) as the comparison set, and prices every
-// rankable pre-token protocol from them with a kernel-weighted median of
-// log(market cap / TVL). The board is every rankable pre-token protocol the
-// snapshot records — the 40 watchlist names plus every other one that passes
-// the watchlist's own rule (not an exchange, not a wrapped / staked /
-// bridged product, not a versioned pool). No protocol name is special-cased
-// anywhere in the scoring: the same function scores every row, and the
-// constants below are the only numbers the model adds to the snapshot.
-//
-// The two things the first build got wrong are fixed here by construction:
-// the leave-one-out check is run twice — once for the multiple alone and
-// once for the full board formula (clamp, growth and maturity included), so
-// the dashboard never presents a partial check as the whole model's
-// accuracy; and the farm plans never tell a reader to move USDC on Bitcoin.
+// Reads the sealed DefiLlama snapshot, keeps live-token protocols (token
+// trades, market cap above zero, TVL above zero, not an exchange) as the
+// comparison set, and prices every rankable pre-token protocol from them
+// with a kernel-weighted median of ln(market cap / TVL). The board is every
+// rankable pre-token protocol: the watchlist names plus every other protocol
+// passing the watchlist's own rule (not an exchange, not wrapped/staked/
+// bridged, not versioned). radar-4 widens the Gaussian kernel bandwidth from
+// 1.0 to 1.25 and re-validates leave-one-out on the wider kernel.
 
 export interface Proto {
   slug: string;
@@ -38,9 +30,9 @@ export interface Snap {
   watchlist: string[];
 }
 
-/** Every number the model adds to the snapshot, stated in one place. */
+/** Every number the model adds to the snapshot, stated in one place. radar-4 tuning. */
 export const TUNING = {
-  bandwidth: 1.25, // Gaussian kernel width on ln(TVL) distance
+  bandwidth: 1.25, // Gaussian kernel width on ln(TVL) distance, widened from radar-3's 1.0
   sameCategory: 1.0, // weight of a comp in the protocol's own category
   otherCategory: 0.35, // weight of a comp in any other category
   multipleLow: 0.02, // clamp on the fitted multiple
@@ -56,6 +48,8 @@ export const TUNING = {
 
 export const MODEL_VERSION = 'radar-4';
 export const LIVE_SHOWN = 24;
+
+const DAY_MS = 86_400_000;
 
 /** Categories the watchlist rule treats as a wrapped / staked / bridged product. */
 const WRAPPED_CATEGORIES = new Set([
@@ -77,7 +71,6 @@ export class SnapError extends Error {
   }
 }
 
-const DAY_MS = 86_400_000;
 const round4 = (n: number): number => Math.round(n * 10_000) / 10_000;
 
 function finiteOr(value: unknown, fallback: number): number {
@@ -125,7 +118,7 @@ interface WeightedLog {
   weight: number;
 }
 
-/** Kernel weights of every comp against a query TVL and category. */
+/** Kernel weights of every comp against a query TVL and category. radar-4 kernel: bandwidth 1.25. */
 function kernelRows(query: Proto, comps: Proto[]): WeightedLog[] {
   const q = Math.log(query.tvl_usd);
   return comps.map((c) => {
@@ -262,8 +255,8 @@ function pctFromLog(logErr: number): number {
  * Leave-one-out validation over the comparison set, run two ways. In both,
  * the held-out protocol never enters its own comparison set and its market
  * cap is never an input — only its TVL and category locate the kernel. The
- * baseline in both is the flat 0.25x multiple the starter shipped with.
- * The dashboard shows both numbers and says which one matches the board.
+ * baseline in both is the flat 0.25x multiple. The dashboard shows both
+ * numbers and says which one matches the board.
  */
 export function validateModel(snap: Snap, comps: Proto[]): Validation {
   const multiErr: number[] = [];
@@ -352,12 +345,8 @@ function isBtcFamily(p: Proto): boolean {
 /**
  * The deposit asset and chain for the plan's main action. Anything whose
  * deposit chain is Bitcoin takes BTC — never USDC on Bitcoin, which does
- * not exist as a native asset there. That covers the Bitcoin-anchored
- * protocols (their category names BTC) and also the two that only happen
- * to list Bitcoin first: Lightning Network (its network moves BTC) and
- * BIMA CDP (a Bitcoin-backed stablecoin protocol, so the collateral is
- * BTC). Bitlayer's own product runs on Bitlayer, per its own docs.
- * Everything else deposits USDC on the protocol's first listed chain.
+ * not exist as a native asset there. Everything else deposits USDC on the
+ * protocol's first listed chain.
  */
 function depositAsset(p: Proto): { asset: string; chain: string } {
   if (p.slug.startsWith('bitlayer') || p.name.toLowerCase().includes('bitlayer')) {
