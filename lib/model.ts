@@ -1,13 +1,10 @@
-// Token Radar model — radar-4 — agent-authored in this session.
+// Token Radar scoring model — radar-4 — agent-authored in this session.
 //
-// Reads the sealed DefiLlama snapshot, keeps live-token protocols (token
-// trades, market cap above zero, TVL above zero, not an exchange) as the
-// comparison set, and prices every rankable pre-token protocol from them
-// with a kernel-weighted median of ln(market cap / TVL). The board is every
-// rankable pre-token protocol: the watchlist names plus every other protocol
-// passing the watchlist's own rule (not an exchange, not wrapped/staked/
-// bridged, not versioned). radar-4 widens the Gaussian kernel bandwidth from
-// 1.0 to 1.25 and re-validates leave-one-out on the wider kernel.
+// radar-4 widens the Gaussian kernel bandwidth from 1.0 (radar-3) to 1.25
+// and re-validates leave-one-out on the wider kernel. Reads the sealed
+// DefiLlama snapshot, keeps live-token protocols as the comparison set,
+// and prices every rankable pre-token protocol with a kernel-weighted
+// median of ln(market cap / TVL).
 
 export interface Proto {
   slug: string;
@@ -22,7 +19,7 @@ export interface Proto {
   symbol: string | null;
 }
 
-export interface Snap {
+export interface Snapshot {
   as_of: string;
   source: string;
   floor_usd: number;
@@ -30,29 +27,29 @@ export interface Snap {
   watchlist: string[];
 }
 
-/** Every number the model adds to the snapshot, stated in one place. radar-4 tuning. */
-export const TUNING = {
-  bandwidth: 1.25, // Gaussian kernel width on ln(TVL) distance, widened from radar-3's 1.0
-  sameCategory: 1.0, // weight of a comp in the protocol's own category
-  otherCategory: 0.35, // weight of a comp in any other category
-  multipleLow: 0.02, // clamp on the fitted multiple
-  multipleHigh: 5.0,
-  growthWeight: 0.5, // how much of the 7-day TVL change feeds the price
-  growthLow: -60, // clamp on the 7-day change, in per cent
-  growthHigh: 120,
-  maturityFloor: 0.6, // youngest protocols still keep 60% of the multiple
-  maturitySpan: 0.4, // up to +40% for three years without a token
-  maturityDays: 1095, // three years, in days
-  unknownAgeDays: 365, // a protocol with no listing date counts as one year old
+/** radar-4 constants, all stated in one place. */
+export const TUNE = {
+  bw: 1.25, // Gaussian kernel width on ln(TVL); widened from radar-3's 1.0
+  sameCat: 1.0, // weight of a comp in the protocol's own category
+  otherCat: 0.35, // weight of a comp in any other category
+  multFloor: 0.02, // lower clamp on fitted multiple
+  multCap: 5.0, // upper clamp on fitted multiple
+  growthW: 0.5, // share of 7-day TVL change that feeds price
+  growthFloor: -60, // clamp on 7-day change, per cent
+  growthCap: 120,
+  maturityFloor: 0.6, // youngest protocols keep 60% of the multiple
+  maturitySpan: 0.4, // up to +40% across three tokenless years
+  maturityDays: 1095, // three years in days
+  unknownAgeDays: 365, // no listing date counts as one year old
 } as const;
 
-export const MODEL_VERSION = 'radar-4';
-export const LIVE_SHOWN = 24;
+export const MODEL = 'radar-4';
+export const LIVE_N = 24;
 
-const DAY_MS = 86_400_000;
+const MS_PER_DAY = 86_400_000;
 
-/** Categories the watchlist rule treats as a wrapped / staked / bridged product. */
-const WRAPPED_CATEGORIES = new Set([
+/** Product categories treated as wrapped / staked / bridged products. */
+const WRAPPED_CATS = new Set([
   'Bridge',
   'Canonical Bridge',
   'Liquid Staking',
@@ -61,8 +58,8 @@ const WRAPPED_CATEGORIES = new Set([
   'CEX',
 ]);
 
-const VERSION_TAIL = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-const WRAPPED_WORD = /\bwrapped\b|\bstaked\b|\bstaking\b/i;
+const VERSION_SUFFIX = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const WRAPPED_TOKEN = /\bwrapped\b|\bstaked\b|\bstaking\b/i;
 
 export class SnapError extends Error {
   constructor(message: string) {
@@ -77,64 +74,61 @@ function finiteOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-/** Days from `listedAt` to the snapshot date; null when the date is missing. */
-export function daysOld(asOf: string, listedAt: string | null): number | null {
+/** Days from listed_at to snapshot date; null when the date is missing. */
+export function protocolAge(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
+  const start = Date.parse(`${asOf}T00:00:00Z`);
+  const end = Date.parse(`${listedAt}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return Math.max(0, Math.floor((start - end) / MS_PER_DAY));
 }
 
 /** True when the snapshot records no token at all for this protocol. */
-export function hasNoToken(p: Proto): boolean {
+export function isPreToken(p: Proto): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
 /**
- * True when the protocol may be ranked: it records no token, and it is not
- * an exchange, a wrapped / staked / bridged product, or a versioned pool.
- * This is the watchlist's own rule, applied to the whole snapshot — which is
- * why the board it produces holds exactly the watchlist plus the early
- * protocols the radar exists to find.
+ * True when the protocol may be ranked: no token on record, and not an
+ * exchange, wrapped/staked/bridged product, or versioned pool.
  */
 export function rankable(p: Proto): boolean {
-  if (!hasNoToken(p)) return false;
-  if (p.category !== null && WRAPPED_CATEGORIES.has(p.category)) return false;
-  if (VERSION_TAIL.test(p.name)) return false;
-  if (WRAPPED_WORD.test(p.name)) return false;
+  if (!isPreToken(p)) return false;
+  if (p.category !== null && WRAPPED_CATS.has(p.category)) return false;
+  if (VERSION_SUFFIX.test(p.name)) return false;
+  if (WRAPPED_TOKEN.test(p.name)) return false;
   return true;
 }
 
-/** The comparison set: live tokens with a market cap and TVL, no exchanges. */
-export function compSet(snap: Snap): Proto[] {
+/** Comparison set: live tokens with market cap and TVL, no exchanges. */
+export function compSet(snap: Snapshot): Proto[] {
   return snap.protocols
-    .filter((p) => !hasNoToken(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
+    .filter((p) => !isPreToken(p) && (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0 && p.category !== 'CEX')
     .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
 }
 
-interface WeightedLog {
+interface WeightedPoint {
   logRatio: number;
   weight: number;
 }
 
-/** Kernel weights of every comp against a query TVL and category. radar-4 kernel: bandwidth 1.25. */
-function kernelRows(query: Proto, comps: Proto[]): WeightedLog[] {
+/** Kernel weights of every comp against a query TVL and category (radar-4: bw 1.25). */
+function weightedRows(query: Proto, comps: Proto[]): WeightedPoint[] {
   const q = Math.log(query.tvl_usd);
   return comps.map((c) => {
     const d = q - Math.log(c.tvl_usd);
-    const near = Math.exp(-(d * d) / (2 * TUNING.bandwidth * TUNING.bandwidth));
+    const near = Math.exp(-(d * d) / (2 * TUNE.bw * TUNE.bw));
     const same = c.category !== null && c.category === query.category;
     return {
       logRatio: Math.log((c.mcap_usd as number) / c.tvl_usd),
-      weight: near * (same ? TUNING.sameCategory : TUNING.otherCategory),
+      weight: near * (same ? TUNE.sameCat : TUNE.otherCat),
     };
   });
 }
 
-/** The weighted median of the log ratios: the fitted log-multiple. */
-export function kernelLogMultiple(query: Proto, comps: Proto[]): number {
-  const rows = kernelRows(query, comps).sort((a, b) => a.logRatio - b.logRatio);
+/** Weighted median of log ratios: the fitted log-multiple. */
+export function logMultiple(query: Proto, comps: Proto[]): number {
+  const rows = weightedRows(query, comps).sort((a, b) => a.logRatio - b.logRatio);
   const total = rows.reduce((s, r) => s + r.weight, 0);
   let acc = 0;
   for (const r of rows) {
@@ -144,30 +138,30 @@ export function kernelLogMultiple(query: Proto, comps: Proto[]): number {
   return rows.length > 0 ? rows[rows.length - 1]!.logRatio : Math.log(0.25);
 }
 
-/** Effective sample size of a weighted set, for the spread below. */
-function effN(rows: WeightedLog[]): number {
+/** Effective sample size of a weighted set, used for the spread below. */
+function effSample(rows: WeightedPoint[]): number {
   const s1 = rows.reduce((s, r) => s + r.weight, 0);
   const s2 = rows.reduce((s, r) => s + r.weight * r.weight, 0);
   return s2 > 0 ? (s1 * s1) / s2 : 0;
 }
 
 /**
- * The spread of the fitted multiple: 1.2533 x the weighted standard
- * deviation of the log ratios, divided by the square root of the effective
- * sample size. The 1.2533 is the median's asymptotic factor (sqrt(pi/2)).
+ * Spread of the fitted multiple: 1.2533 x weighted standard deviation of
+ * log ratios divided by sqrt of effective sample size. 1.2533 = sqrt(pi/2).
  */
-export function kernelSpread(query: Proto, comps: Proto[], logMultiple: number): number {
-  const rows = kernelRows(query, comps);
-  const n = effN(rows);
+export function multipleSpread(query: Proto, comps: Proto[], logMult: number): number {
+  const rows = weightedRows(query, comps);
+  const n = effSample(rows);
   if (n <= 0) return 2.26;
-  const mean = rows.reduce((s, r) => s + r.weight * r.logRatio, 0) / rows.reduce((s, r) => s + r.weight, 0);
+  const mean =
+    rows.reduce((s, r) => s + r.weight * r.logRatio, 0) / rows.reduce((s, r) => s + r.weight, 0);
   const variance =
     rows.reduce((s, r) => s + r.weight * (r.logRatio - mean) * (r.logRatio - mean), 0) /
     rows.reduce((s, r) => s + r.weight, 0);
   return (1.2533 * Math.sqrt(variance)) / Math.sqrt(n);
 }
 
-export interface Scored {
+export interface ScoredRow {
   implied: number;
   low: number;
   high: number;
@@ -182,26 +176,26 @@ export interface Scored {
   nearest: { slug: string; name: string; multiple: number }[];
 }
 
-/** Growth and maturity multipliers for one protocol, from its own record. */
+/** Growth and maturity multipliers from the protocol's own record. */
 export function growthAndMaturity(
   p: Proto,
   asOf: string,
 ): { growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
-  const age = daysOld(asOf, p.listed_at);
+  const age = protocolAge(asOf, p.listed_at);
   const raw = finiteOr(p.change_7d, 0);
-  const growthPct = Math.min(TUNING.growthHigh, Math.max(TUNING.growthLow, raw));
-  const growthMult = 1 + (growthPct / 100) * TUNING.growthWeight;
-  const ageForModel = age ?? TUNING.unknownAgeDays;
-  const capped = Math.min(Math.max(ageForModel, 0), TUNING.maturityDays);
-  const maturityMult = TUNING.maturityFloor + (capped / TUNING.maturityDays) * TUNING.maturitySpan;
+  const growthPct = Math.min(TUNE.growthCap, Math.max(TUNE.growthFloor, raw));
+  const growthMult = 1 + (growthPct / 100) * TUNE.growthW;
+  const ageForModel = age ?? TUNE.unknownAgeDays;
+  const capped = Math.min(Math.max(ageForModel, 0), TUNE.maturityDays);
+  const maturityMult = TUNE.maturityFloor + (capped / TUNE.maturityDays) * TUNE.maturitySpan;
   return { growthPct, growthMult, maturityMult, age };
 }
 
-/** The full board formula for one protocol, fitted from `comps`. */
-export function scoreOne(p: Proto, asOf: string, comps: Proto[]): Scored {
-  const logMultiple = kernelLogMultiple(p, comps);
-  const multiple = Math.min(TUNING.multipleHigh, Math.max(TUNING.multipleLow, Math.exp(logMultiple)));
-  const spread = kernelSpread(p, comps, logMultiple);
+/** Full board formula for one protocol, fitted from comps. */
+export function scoreProtocol(p: Proto, asOf: string, comps: Proto[]): ScoredRow {
+  const logMult = logMultiple(p, comps);
+  const multiple = Math.min(TUNE.multCap, Math.max(TUNE.multFloor, Math.exp(logMult)));
+  const spread = multipleSpread(p, comps, logMult);
   const { growthPct, growthMult, maturityMult, age } = growthAndMaturity(p, asOf);
   const base = p.tvl_usd * multiple * growthMult * maturityMult;
   const implied = Math.max(1, Math.round(base));
@@ -222,7 +216,7 @@ export function scoreOne(p: Proto, asOf: string, comps: Proto[]): Scored {
     low,
     high,
     multiple: round4(multiple),
-    logMultiple: round4(logMultiple),
+    logMultiple: round4(logMult),
     spread: round4(spread),
     growthPct,
     growthMult: round4(growthMult),
@@ -233,12 +227,24 @@ export function scoreOne(p: Proto, asOf: string, comps: Proto[]): Scored {
   };
 }
 
-export interface Validation {
+export interface ValidationResult {
   comps: number;
-  /** Leave-one-out on the multiple alone (no clamp, no growth, no maturity). */
-  multipleOnly: { medianAbsLogError: number; medianAbsPctError: number; baselineMedianAbsLogError: number; baselineMedianAbsPctError: number; wins: number };
-  /** Leave-one-out on the full board formula, clamp and all. */
-  fullFormula: { medianAbsLogError: number; medianAbsPctError: number; baselineMedianAbsLogError: number; baselineMedianAbsPctError: number; wins: number };
+  /** Leave-one-out on the multiple alone. */
+  multipleOnly: {
+    medianAbsLogError: number;
+    medianAbsPctError: number;
+    baselineMedianAbsLogError: number;
+    baselineMedianAbsPctError: number;
+    wins: number;
+  };
+  /** Leave-one-out on the full board formula. */
+  fullFormula: {
+    medianAbsLogError: number;
+    medianAbsPctError: number;
+    baselineMedianAbsLogError: number;
+    baselineMedianAbsPctError: number;
+    wins: number;
+  };
 }
 
 function medianOf(values: number[]): number {
@@ -247,18 +253,12 @@ function medianOf(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-function pctFromLog(logErr: number): number {
+function logErrToPct(logErr: number): number {
   return (Math.exp(logErr) - 1) * 100;
 }
 
-/**
- * Leave-one-out validation over the comparison set, run two ways. In both,
- * the held-out protocol never enters its own comparison set and its market
- * cap is never an input — only its TVL and category locate the kernel. The
- * baseline in both is the flat 0.25x multiple. The dashboard shows both
- * numbers and says which one matches the board.
- */
-export function validateModel(snap: Snap, comps: Proto[]): Validation {
+/** Leave-one-out validation over comps, run two ways. */
+export function validateSnapshot(snap: Snapshot, comps: Proto[]): ValidationResult {
   const multiErr: number[] = [];
   const multiBase: number[] = [];
   const fullErr: number[] = [];
@@ -267,16 +267,15 @@ export function validateModel(snap: Snap, comps: Proto[]): Validation {
   let fullWins = 0;
   for (const held of comps) {
     const rest = comps.filter((c) => c.slug !== held.slug);
-    const logMult = kernelLogMultiple(held, rest);
+    const logMult = logMultiple(held, rest);
     const actual = Math.log((held.mcap_usd as number) / held.tvl_usd);
     const eMulti = Math.abs(logMult - actual);
     const eMultiBase = Math.abs(Math.log(0.25) - actual);
     multiErr.push(eMulti);
     multiBase.push(eMultiBase);
     if (eMulti < eMultiBase) multiWins++;
-    // Full formula: clamp the multiple, then apply this protocol's own
-    // growth and maturity — exactly what the board does for a ranked row.
-    const multiple = Math.min(TUNING.multipleHigh, Math.max(TUNING.multipleLow, Math.exp(logMult)));
+    // Full formula: clamp multiple, apply growth and maturity.
+    const multiple = Math.min(TUNE.multCap, Math.max(TUNE.multFloor, Math.exp(logMult)));
     const { growthMult, maturityMult } = growthAndMaturity(held, snap.as_of);
     const predicted = held.tvl_usd * multiple * growthMult * maturityMult;
     const eFull = Math.abs(Math.log(predicted / (held.mcap_usd as number)));
@@ -294,16 +293,16 @@ export function validateModel(snap: Snap, comps: Proto[]): Validation {
     comps: comps.length,
     multipleOnly: {
       medianAbsLogError: round4(mMulti),
-      medianAbsPctError: round4(pctFromLog(mMulti)),
+      medianAbsPctError: round4(logErrToPct(mMulti)),
       baselineMedianAbsLogError: round4(mMultiBase),
-      baselineMedianAbsPctError: round4(pctFromLog(mMultiBase)),
+      baselineMedianAbsPctError: round4(logErrToPct(mMultiBase)),
       wins: multiWins,
     },
     fullFormula: {
       medianAbsLogError: round4(mFull),
-      medianAbsPctError: round4(pctFromLog(mFull)),
+      medianAbsPctError: round4(logErrToPct(mFull)),
       baselineMedianAbsLogError: round4(mFullBase),
-      baselineMedianAbsPctError: round4(pctFromLog(mFullBase)),
+      baselineMedianAbsPctError: round4(logErrToPct(mFullBase)),
       wins: fullWins,
     },
   };
@@ -311,8 +310,8 @@ export function validateModel(snap: Snap, comps: Proto[]): Validation {
 
 // ---------------------------------------------------------------- farm plans
 
-/** Gas for one ordinary transaction on a chain family, in whole dollars. */
-function gasFor(chain: string): number {
+/** Gas for one ordinary transaction on a chain family, whole dollars. */
+function gasCost(chain: string): number {
   if (chain === 'Ethereum') return 8;
   if (chain === 'Bitcoin') return 3;
   if (chain === 'Solana') return 1;
@@ -320,21 +319,21 @@ function gasFor(chain: string): number {
   return 4;
 }
 
-function capitalFor(p: Proto): number {
+function capitalAmount(p: Proto): number {
   if (p.tvl_usd >= 5_000_000_000) return 250;
   if (p.tvl_usd >= 1_000_000_000) return 150;
   if (p.tvl_usd >= 100_000_000) return 100;
   return 50;
 }
 
-function holdFor(age: number | null): number {
+function holdDays(age: number | null): number {
   if (age === null) return 30;
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
 }
 
-function firstChain(p: Proto): string {
+function primaryChain(p: Proto): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
@@ -342,25 +341,20 @@ function isBtcFamily(p: Proto): boolean {
   return (p.category ?? '').toLowerCase().includes('btc');
 }
 
-/**
- * The deposit asset and chain for the plan's main action. Anything whose
- * deposit chain is Bitcoin takes BTC — never USDC on Bitcoin, which does
- * not exist as a native asset there. Everything else deposits USDC on the
- * protocol's first listed chain.
- */
-function depositAsset(p: Proto): { asset: string; chain: string } {
+/** Deposit asset and chain for the plan's main action. */
+function depositAssetAndChain(p: Proto): { asset: string; chain: string } {
   if (p.slug.startsWith('bitlayer') || p.name.toLowerCase().includes('bitlayer')) {
     return { asset: 'BTC', chain: 'Bitlayer' };
   }
-  const chain = firstChain(p);
+  const chain = primaryChain(p);
   if (chain === 'Bitcoin' || isBtcFamily(p)) {
     return { asset: 'BTC', chain };
   }
   return { asset: 'USDC', chain };
 }
 
-/** The main farming action for one protocol, from its category and record. */
-function mainAction(p: Proto, capital: number, asset: string, chain: string): string {
+/** Main farming action from category and record. */
+function mainFarmAction(p: Proto, capital: number, asset: string, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
   if (c.includes('curator') || c.includes('allocator') || c.includes('indexes') || c.includes('index'))
@@ -388,8 +382,8 @@ function mainAction(p: Proto, capital: number, asset: string, chain: string): st
   return `Deposit $${capital} of ${asset} into ${name} on ${chain} and keep the position open.`;
 }
 
-/** A second, different qualifying action for the same protocol. */
-function secondAction(p: Proto): string {
+/** Second, different qualifying action for the same protocol. */
+function secondFarmAction(p: Proto): string {
   const c = (p.category ?? '').toLowerCase();
   if (isBtcFamily(p)) return 'move a second, smaller BTC deposit through the same vault and check the peg holds';
   if (c.includes('curator') || c.includes('allocator') || c.includes('indexes') || c.includes('index'))
@@ -410,9 +404,9 @@ function secondAction(p: Proto): string {
   return 'repeat the deposit with a smaller amount and record both transactions';
 }
 
-/** The setup step, varied by chain family and by watchlist membership. */
-function setupStep(p: Proto, onWatchlist: boolean): string {
-  const chain = firstChain(p);
+/** Setup step, varied by chain family and watchlist membership. */
+function setupFarmStep(p: Proto, onWatchlist: boolean): string {
+  const chain = primaryChain(p);
   const tail = onWatchlist
     ? ' This protocol is on the snapshot watchlist, so keep the wallet separate from your main funds.'
     : ' Keep this wallet separate from your main funds.';
@@ -423,9 +417,9 @@ function setupStep(p: Proto, onWatchlist: boolean): string {
   return `Use a fresh wallet on ${chain} that holds only the funds you plan to farm, and keep its seed phrase offline.${tail}`;
 }
 
-/** The points step: hedged — it never assumes a points program exists. */
-function pointsStep(p: Proto): string {
-  const chain = firstChain(p);
+/** Points step: hedged, never assumes a points program exists. */
+function pointsFarmStep(p: Proto): string {
+  const chain = primaryChain(p);
   if (isBtcFamily(p))
     return `Check ${p.name}'s official app or docs on ${chain} for any points, rewards, or qualification program and whether this activity counts; follow only a link the protocol itself publishes.`;
   const c = (p.category ?? '').toLowerCase();
@@ -434,8 +428,8 @@ function pointsStep(p: Proto): string {
   return `Check ${p.name}'s official app or docs for any points, rewards, or qualification program and whether this activity counts; follow only a link the protocol itself publishes.`;
 }
 
-function holdStep(p: Proto, age: number | null, hold: number, onWatchlist: boolean): string {
-  const chain = firstChain(p);
+function holdFarmStep(p: Proto, age: number | null, hold: number, onWatchlist: boolean): string {
+  const chain = primaryChain(p);
   const ageNote =
     age !== null && age < 180
       ? ' A younger protocol changes fast, so check the position weekly while it runs.'
@@ -454,7 +448,7 @@ function holdStep(p: Proto, age: number | null, hold: number, onWatchlist: boole
   return `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.${ageNote}${chainNote}${watch}`;
 }
 
-function logStep(p: Proto, capital: number, age: number | null, onWatchlist: boolean): string {
+function logFarmStep(p: Proto, capital: number, age: number | null, onWatchlist: boolean): string {
   const notes: string[] = [];
   if (p.tvl_usd >= 1_000_000_000) notes.push(`with the $${capital} position marked as a large-protocol position`);
   else if (p.tvl_usd >= 100_000_000) notes.push('with the position size noted beside the entry');
@@ -462,7 +456,7 @@ function logStep(p: Proto, capital: number, age: number | null, onWatchlist: boo
   if (age !== null && age < 180) notes.push('with the weekly checks noted while the protocol is young');
   else if (age !== null && age >= 1095) notes.push("with the protocol's long history noted");
   else if (age === null) notes.push('with the listing date marked as unknown');
-  const chain = firstChain(p);
+  const chain = primaryChain(p);
   if (chain === 'Bitcoin') notes.push('keeping the Bitcoin transaction ids beside the wallet address');
   else if (chain === 'Solana') notes.push('keeping the Solana transaction signatures beside the wallet address');
   else if (chain === 'Ethereum') notes.push('keeping the Ethereum transaction hashes beside the wallet address');
@@ -470,40 +464,35 @@ function logStep(p: Proto, capital: number, age: number | null, onWatchlist: boo
   return `Write the wallet, the dates and every transaction in a farm log${tail} so you can repeat the position or unwind it.`;
 }
 
-function asStep(text: string, cost: string, time: string): string {
+function formatStep(text: string, cost: string, time: string): string {
   let s = `${text} Cost: ${cost}. Time: ${time}.`;
   if (s.length > 600) s = `${s.slice(0, 596)}...`;
   if (s.length < 20) s = `${s} Hold the position and check the protocol's own page.`;
   return s;
 }
 
-/**
- * A protocol's farm plan: six steps, each an action with a cost and a time,
- * derived only from the protocol's own record (category, chains, TVL, age,
- * watchlist membership). It promises no airdrop, reward, or profit — it
- * only says what to do, what it costs, and how long it takes.
- */
+/** Farm plan: six steps derived only from the protocol's own record. */
 export function farmPlan(p: Proto, age: number | null, onWatchlist: boolean): string[] {
-  const capital = capitalFor(p);
-  const hold = holdFor(age);
-  const { asset, chain } = depositAsset(p);
-  const gas = gasFor(chain);
+  const capital = capitalAmount(p);
+  const hold = holdDays(age);
+  const { asset, chain } = depositAssetAndChain(p);
+  const gas = gasCost(chain);
   const weekly = chain === 'Solana' ? 1 : chain === 'Ethereum' ? 8 : gas;
   return [
-    asStep(setupStep(p, onWatchlist), `under $${gas} of gas for the first transaction`, '5 minutes'),
-    asStep(mainAction(p, capital, asset, chain), `$${capital} of capital and about $${gas} of gas`, '15 minutes to set up'),
-    asStep(
-      `Once a week, ${secondAction(p)}.`,
+    formatStep(setupFarmStep(p, onWatchlist), `under $${gas} of gas for the first transaction`, '5 minutes'),
+    formatStep(mainFarmAction(p, capital, asset, chain), `$${capital} of capital and about $${gas} of gas`, '15 minutes to set up'),
+    formatStep(
+      `Once a week, ${secondFarmAction(p)}.`,
       `about $${weekly} of gas a week`,
       '10 minutes a week',
     ),
-    asStep(holdStep(p, age, hold, onWatchlist), `the $${capital} stays in the position`, `${hold} days`),
-    asStep(pointsStep(p), 'no fee to check, and never pay to take part', '10 minutes'),
-    asStep(logStep(p, capital, age, onWatchlist), 'nothing but the log', '5 minutes'),
+    formatStep(holdFarmStep(p, age, hold, onWatchlist), `the $${capital} stays in the position`, `${hold} days`),
+    formatStep(pointsFarmStep(p), 'no fee to check, and never pay to take part', '10 minutes'),
+    formatStep(logFarmStep(p, capital, age, onWatchlist), 'nothing but the log', '5 minutes'),
   ];
 }
 
-// ---------------------------------------------------------------- board
+// ---------------------------------------------------------------- board assembly
 
 export interface BoardRow {
   rank: number;
@@ -551,7 +540,7 @@ export interface RadarPayload {
   source: string;
   floor_usd: number;
   model_version: string;
-  tuning: typeof TUNING;
+  tuning: typeof TUNE;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -559,7 +548,7 @@ export interface RadarPayload {
   excluded_pre_token: number;
   live_total: number;
   live_shown: number;
-  validation: Validation;
+  validation: ValidationResult;
   rows: BoardRow[];
   live: LiveLite[];
   comps: CompLite[];
@@ -571,12 +560,12 @@ export interface BuiltRadar {
 }
 
 /** The whole board: every rankable pre-token protocol, scored and ranked. */
-export function buildRadar(snap: Snap): BuiltRadar {
+export function buildBoard(snap: Snapshot): BuiltRadar {
   const comps = compSet(snap);
-  const validation = validateModel(snap, comps);
+  const validation = validateSnapshot(snap, comps);
   const watch = new Set(snap.watchlist);
   const candidates = snap.protocols.filter(rankable);
-  const scored = candidates.map((p) => ({ p, s: scoreOne(p, snap.as_of, comps) }));
+  const scored = candidates.map((p) => ({ p, s: scoreProtocol(p, snap.as_of, comps) }));
   scored.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   const board: BoardRow[] = scored.map((entry, i) => ({
     rank: i + 1,
@@ -602,7 +591,7 @@ export function buildRadar(snap: Snap): BuiltRadar {
   }));
   const live: LiveLite[] = [...comps]
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
-    .slice(0, LIVE_SHOWN)
+    .slice(0, LIVE_N)
     .map((p) => ({
       slug: p.slug,
       name: p.name,
@@ -612,13 +601,13 @@ export function buildRadar(snap: Snap): BuiltRadar {
       mcap_usd: p.mcap_usd as number,
       change_7d: p.change_7d,
     }));
-  const preTotal = snap.protocols.filter(hasNoToken).length;
+  const preTotal = snap.protocols.filter(isPreToken).length;
   const payload: RadarPayload = {
     as_of: snap.as_of,
     source: snap.source,
     floor_usd: snap.floor_usd,
-    model_version: MODEL_VERSION,
-    tuning: TUNING,
+    model_version: MODEL,
+    tuning: TUNE,
     watchlist_size: snap.watchlist.length,
     board_size: board.length,
     early_size: board.filter((r) => !r.watchlist).length,
@@ -640,8 +629,8 @@ export function buildRadar(snap: Snap): BuiltRadar {
   return { board, payload };
 }
 
-/** The snapshot out of a file's text, refused unless it is the shape scored. */
-export function parseSnap(text: string): Snap {
+/** Parse snapshot.json text; refuse unless it matches the expected shape. */
+export function parseSnapshot(text: string): Snapshot {
   let raw: unknown;
   try {
     raw = JSON.parse(text);
@@ -679,8 +668,8 @@ export function parseSnap(text: string): Snap {
   return { as_of: o.as_of, source: o.source, floor_usd: o.floor_usd, protocols, watchlist: o.watchlist as string[] };
 }
 
-/** Why a board is not one the gate will take, or null when it is clean. */
-export function boardProblem(board: BoardRow[], snap: Snap): string | null {
+/** Reject a board the gate won't take, or null when clean. */
+export function boardProblem(board: BoardRow[], snap: Snapshot): string | null {
   const slugs = new Set(board.map((r) => r.slug));
   const missing = snap.watchlist.filter((s) => !slugs.has(s));
   if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
@@ -698,7 +687,7 @@ export function boardProblem(board: BoardRow[], snap: Snap): string | null {
   return null;
 }
 
-/** The dashboard's dataset as one script: no fetch, no network. */
+/** Dashboard dataset as one script: no fetch, no network. */
 export function dataScript(payload: RadarPayload): string {
   return `window.RADAR=${JSON.stringify(payload)};\n`;
 }
